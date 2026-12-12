@@ -759,6 +759,12 @@ if(CONFIG_BLUETOOTH)
   list(APPEND CFLAGS -Wno-strict-prototypes)
 
   nuttx_add_library(libbluetooth STATIC)
+  if(CONFIG_ZEPHYR_REPO_DEFAULT AND
+     (CONFIG_BLUETOOTH_STACK_BREDR_ZBLUE OR CONFIG_BLUETOOTH_STACK_LE_ZBLUE))
+    # The adapter includes Zephyr headers directly, including settings_zblue.h.
+    target_include_directories(libbluetooth PRIVATE
+      "$<TARGET_PROPERTY:zblue_headers,INTERFACE_INCLUDE_DIRECTORIES>")
+  endif()
 
   # Add Applications
   if(CONFIG_BLUETOOTH_SERVER)
