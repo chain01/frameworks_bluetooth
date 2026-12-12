@@ -20,14 +20,13 @@
 #include "bt_spp.h"
 #include "bt_tools.h"
 #include "bt_uuid.h"
-#include "euv_pty.h"
+#include "euv_pipe.h"
 #include "uv_thread_loop.h"
 
 typedef struct {
     struct list_node node;
-    euv_pty_t* pty;
-    int fd;
-    int port;
+    euv_pipe_t* pipe;
+    uint16_t port;
 } spp_device_t;
 
 typedef struct {
@@ -101,7 +100,7 @@ static void usage(void)
     }
 }
 
-static spp_device_t* find_pty_by_port(int port)
+static spp_device_t* find_device_by_port(int port)
 {
     struct list_node* list = &device_list;
     struct list_node* node;
@@ -119,33 +118,15 @@ static spp_device_t* find_pty_by_port(int port)
     return NULL;
 }
 
-static spp_device_t* find_pty_by_handle(void* handle)
-{
-    struct list_node* list = &device_list;
-    struct list_node* node;
-    spp_device_t* device;
-
-    list_for_every(list, node)
-    {
-        device = (spp_device_t*)node;
-        if (device->pty == handle) {
-            return device;
-        }
-    }
-
-    PRINT("Device not found for handle:%p", handle);
-    return NULL;
-}
-
-static void bulk_trans_complete(euv_pty_t* handle, uint8_t* buf, int status)
+static void bulk_trans_complete(euv_pipe_t* handle, uint8_t* buf, int status)
 {
     transmit_context_t* ctx = &trans_ctx;
 
-    ctx->bulk_count--;
-    if (ctx->bulk_count)
-        euv_pty_write(handle, buf, ctx->bulk_length, bulk_trans_complete);
-    else
-        free(buf);
+    if (status >= 0 && ctx->handle == handle && --ctx->bulk_count > 0 &&
+        euv_pipe_write(handle, buf, ctx->bulk_length, bulk_trans_complete) == 0)
+        return;
+
+    free(buf);
 }
 
 static void spp_trans_reset(void)
@@ -172,7 +153,7 @@ static void speed_test_start(void* cmd)
 
     free(msg);
 
-    device = find_pty_by_port(port);
+    device = find_device_by_port(port);
     if (!device)
         return;
 
@@ -180,7 +161,7 @@ static void speed_test_start(void* cmd)
         PRINT("spp is testing");
         return;
     }
-    ctx->handle = device->pty;
+    ctx->handle = device->pipe;
     ctx->state = TRANS_SENDING;
     ctx->bulk_length = 990;
     ctx->bulk_count = times;
@@ -188,11 +169,11 @@ static void speed_test_start(void* cmd)
 
     memset(start, 0, sizeof(start));
     sprintf((char*)start, "START:%" PRIu32 ";", ctx->trans_total_size);
-    euv_pty_write(device->pty, start, strlen((const char*)start), NULL);
+    euv_pipe_write(device->pipe, start, strlen((const char*)start), NULL);
     PRINT("transmit start, waiting for %" PRIu32 " bytes transmit done", ctx->trans_total_size);
 }
 
-static void spp_data_received(euv_pty_t* handle, const uint8_t* buf, ssize_t size)
+static void spp_data_received(euv_pipe_t* handle, const uint8_t* buf, ssize_t size)
 {
     transmit_context_t* ctx = &trans_ctx;
 
@@ -203,28 +184,39 @@ static void spp_data_received(euv_pty_t* handle, const uint8_t* buf, ssize_t siz
 
     switch (ctx->state) {
     case TRANS_IDLE:
-        if (strncmp((const char*)buf, TRANS_START, strlen(TRANS_START)) == 0) {
+        if ((size_t)size > strlen(TRANS_START) && size < 32 &&
+            buf[size - 1] == ';' && memcmp(buf, TRANS_START, strlen(TRANS_START)) == 0) {
+            char command[32];
+            memcpy(command, buf, size);
+            command[size] = '\0';
             spp_trans_reset();
             ctx->handle = handle;
             ctx->state = TRANS_RECVING;
-            sscanf((const char*)buf, "START:%" PRIu32 ";", &ctx->trans_total_size);
+            if (sscanf(command, "START:%" SCNu32 ";", &ctx->trans_total_size) != 1) {
+                spp_trans_reset();
+                return;
+            }
             PRINT("receive start, waiting for %" PRIu32 " bytes transmit done", ctx->trans_total_size);
-            euv_pty_write(handle, (uint8_t*)TRANS_START_ACK, strlen(TRANS_START_ACK), NULL);
+            euv_pipe_write(handle, (uint8_t*)TRANS_START_ACK, strlen(TRANS_START_ACK), NULL);
             ctx->start_timestamp = get_timestamp_msec();
         } else
             lib_dumpbuffer("spp read", buf, size);
         break;
     case TRANS_SENDING:
-        if (strncmp((const char*)buf, TRANS_EOF, strlen(TRANS_EOF)) == 0) {
+        if ((size_t)size >= strlen(TRANS_EOF) && memcmp(buf, TRANS_EOF, strlen(TRANS_EOF)) == 0) {
             ctx->end_timestamp = get_timestamp_msec();
             show_result(ctx->start_timestamp, ctx->end_timestamp, ctx->trans_total_size);
             spp_trans_reset();
-        } else if (strncmp((const char*)buf, TRANS_START_ACK, strlen(TRANS_START_ACK)) == 0) {
+        } else if ((size_t)size >= strlen(TRANS_START_ACK) && memcmp(buf, TRANS_START_ACK, strlen(TRANS_START_ACK)) == 0) {
             sem_post(&spp_send_sem);
             ctx->bulk_buf = malloc(ctx->bulk_length);
+            if (!ctx->bulk_buf) {
+                spp_trans_reset();
+                return;
+            }
             memset(ctx->bulk_buf, 0xA5, ctx->bulk_length);
             ctx->start_timestamp = get_timestamp_msec();
-            euv_pty_write(handle, ctx->bulk_buf, ctx->bulk_length, bulk_trans_complete);
+            euv_pipe_write(handle, ctx->bulk_buf, ctx->bulk_length, bulk_trans_complete);
         }
         break;
     case TRANS_RECVING:
@@ -232,7 +224,7 @@ static void spp_data_received(euv_pty_t* handle, const uint8_t* buf, ssize_t siz
         if (ctx->received_size >= ctx->trans_total_size) {
             ctx->end_timestamp = get_timestamp_msec();
             show_result(ctx->start_timestamp, ctx->end_timestamp, ctx->trans_total_size);
-            euv_pty_write(handle, (uint8_t*)TRANS_EOF, 4, NULL);
+            euv_pipe_write(handle, (uint8_t*)TRANS_EOF, 4, NULL);
             spp_trans_reset();
         }
         break;
@@ -241,35 +233,22 @@ static void spp_data_received(euv_pty_t* handle, const uint8_t* buf, ssize_t siz
     }
 }
 
-static void pty_read_cb(euv_pty_t* handle, const uint8_t* buf, ssize_t size)
+static void pipe_read_cb(euv_pipe_t* pipe, const uint8_t* buf, ssize_t size)
 {
     if (size > 0)
-        spp_data_received(handle, buf, size);
-    else if (size < 0) {
-        PRINT("%s read failed, status:%d", __func__, (int)size);
-        euv_pty_read_stop(handle);
-        spp_device_t* device = find_pty_by_handle(handle);
-        if (device == NULL)
-            return;
-
-        euv_pty_close(device->pty);
-        device->pty = NULL;
-        list_delete(&device->node);
-        free(device);
-    }
+        spp_data_received(pipe, buf, size);
+    else if (size < 0)
+        PRINT("SPP proxy read: %s", uv_strerror(size));
 }
 
-static void check_resource_release(uint16_t port)
+static void release_device(spp_device_t* device)
 {
-    spp_device_t* device;
-
-    device = find_pty_by_port(port);
-    if (device == NULL)
-        return;
-
-    euv_pty_close(device->pty);
-    device->pty = NULL;
     list_delete(&device->node);
+    if (trans_ctx.handle == device->pipe)
+        spp_trans_reset();
+    /* A pending connect callback can still run after disconnection. */
+    device->pipe->data = NULL;
+    euv_pipe_disconnect(device->pipe);
     free(device);
 }
 
@@ -280,14 +259,6 @@ static void connection_state_process(void* data)
 
     bt_addr_ba2str(&msg->addr, addr_str);
     PRINT("%s addr:%s, scn: %" PRIx16 ", port: %" PRIx16 ", state:%" PRIu32, __func__, addr_str, msg->scn, msg->port, msg->state);
-
-    if (msg->state == PROFILE_STATE_DISCONNECTED) {
-        check_resource_release(msg->port);
-        /**
-         * Reset the SPP transation ctx when SPP disconnct.
-         */
-        spp_trans_reset();
-    }
 
     free(msg);
 }
@@ -308,46 +279,70 @@ static void connection_state_callback(void* handle, bt_address_t* addr, uint16_t
     do_in_thread_loop(&spp_thread_loop, connection_state_process, (void*)msg);
 }
 
-static void pty_open_process(void* data)
+static void proxy_connected(euv_pipe_t* pipe, int status, void* arg)
 {
-    spp_cmd_t* msg = data;
-    char addr_str[BT_ADDR_STR_LENGTH] = { 0 };
-
-    int fd = open(msg->name, O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (fd < 0)
+    spp_device_t* device = pipe->data;
+    if (!device)
         return;
 
-    bt_addr_ba2str(&msg->addr, addr_str);
-
-    PRINT("%s addr:%s, scn:%d, port: %d, name:%s, slave fd:%d", __func__, addr_str, msg->scn, msg->port, msg->name, fd);
-    spp_device_t* device = malloc(sizeof(spp_device_t));
-    device->fd = fd;
-    device->port = msg->port;
-    free(msg);
-    device->pty = euv_pty_init(&spp_thread_loop, fd, UV_TTY_MODE_IO);
-    if (device->pty == NULL) {
-        free(device);
-        PRINT("%s pty init error", __func__);
+    if (status == 0)
+        status = euv_pipe_read_start(pipe, 2048, pipe_read_cb, NULL);
+    if (status < 0) {
+        PRINT("SPP proxy open: %s", uv_strerror(status));
+        release_device(device);
         return;
     }
 
-    list_add_tail(&device_list, &device->node);
-    euv_pty_read_start(device->pty, 2048, pty_read_cb);
+    PRINT("SPP proxy ready, port:%u", device->port);
 }
 
-static void pty_open_callback(void* handle, bt_address_t* addr, uint16_t scn, uint16_t port, char* name)
+static void proxy_state_process(void* data)
 {
-    spp_cmd_t* msg = malloc(sizeof(spp_cmd_t));
+    spp_cmd_t* msg = data;
+    spp_device_t* device;
+
+    if (msg->state == SPP_PROXY_STATE_DISCONNECTED) {
+        device = find_device_by_port(msg->port);
+        if (device)
+            release_device(device);
+    } else {
+        device = calloc(1, sizeof(*device));
+        if (device) {
+            device->port = msg->port;
+            device->pipe = euv_pipe_connect(&spp_thread_loop, msg->name, proxy_connected, NULL);
+            if (device->pipe) {
+                device->pipe->data = device;
+                list_add_tail(&device_list, &device->node);
+            } else {
+                free(device);
+                PRINT("SPP proxy connect failed");
+            }
+        }
+    }
+
+    free(msg);
+}
+
+static void proxy_state_callback(void* handle, bt_address_t* addr, spp_proxy_state_t state,
+    uint16_t scn, uint16_t port, char* name)
+{
+    if (state != SPP_PROXY_STATE_CONNECTED && state != SPP_PROXY_STATE_DISCONNECTED)
+        return;
+    size_t length = name ? strlen(name) + 1 : 0;
+    if (state == SPP_PROXY_STATE_CONNECTED && !length)
+        return;
+
+    spp_cmd_t* msg = calloc(1, sizeof(*msg) + length);
     if (!msg)
         return;
 
-    msg->handle = handle;
-    memcpy(&msg->addr, addr, sizeof(bt_address_t));
-    msg->scn = scn;
+    msg->state = state;
     msg->port = port;
-    msg->name = strdup(name);
-
-    do_in_thread_loop(&spp_thread_loop, pty_open_process, (void*)msg);
+    if (length) {
+        msg->name = (char*)(msg + 1);
+        memcpy(msg->name, name, length);
+    }
+    do_in_thread_loop(&spp_thread_loop, proxy_state_process, msg);
 }
 
 static int start_server_cmd(void* handle, int argc, char* argv[])
@@ -454,7 +449,7 @@ static void spp_disconnect(void* data)
     spp_cmd_t* msg = data;
     bt_address_t addr;
 
-    device = find_pty_by_port(msg->port);
+    device = find_device_by_port(msg->port);
     if (device == NULL) {
         free(data);
         return;
@@ -484,7 +479,7 @@ static int disconnect_cmd(void* handle, int argc, char* argv[])
     return CMD_OK;
 }
 
-static void write_complete(euv_pty_t* handle, uint8_t* buf, int status)
+static void write_complete(euv_pipe_t* handle, uint8_t* buf, int status)
 {
     free(buf);
 }
@@ -494,16 +489,17 @@ static void spp_write(void* data)
     spp_device_t* device;
     spp_cmd_t* msg = data;
 
-    device = find_pty_by_port(msg->port);
+    device = find_device_by_port(msg->port);
     if (!device)
         goto error;
 
-    if (trans_ctx.handle == device->pty) {
+    if (trans_ctx.handle == device->pipe) {
         PRINT("spp is testing");
         goto error;
     }
 
-    euv_pty_write(device->pty, msg->buf, msg->len, write_complete);
+    if (euv_pipe_write(device->pipe, msg->buf, msg->len, write_complete) < 0)
+        goto error;
     free(msg);
     return;
 
@@ -575,9 +571,9 @@ static int dump_cmd(void* handle, int argc, char* argv[])
 }
 
 static spp_callbacks_t spp_cbs = {
-    sizeof(spp_callbacks_t),
-    pty_open_callback,
-    connection_state_callback,
+    .size = sizeof(spp_callbacks_t),
+    .connection_state_cb = connection_state_callback,
+    .proxy_state_cb = proxy_state_callback,
 };
 
 int spp_command_init(void* handle)
@@ -585,7 +581,7 @@ int spp_command_init(void* handle)
     sem_init(&spp_send_sem, 0, 0);
     thread_loop_init(&spp_thread_loop);
     thread_loop_run(&spp_thread_loop, true, "spp_client");
-    spp_app_handle = bt_spp_register_app_ext(handle, "bttool", SPP_PORT_TYPE_TTY, &spp_cbs);
+    spp_app_handle = bt_spp_register_app_with_name(handle, "bttool", &spp_cbs);
 
     return 0;
 }

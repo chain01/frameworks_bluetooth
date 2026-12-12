@@ -285,7 +285,7 @@ static ssize_t read_value(struct bt_conn* conn, const struct bt_gatt_attr* attr,
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
     }
 
-    element = (gatt_element_t*)attr->user_data;
+    element = ((struct gatt_user_data*)attr->user_data)->element;
 
     bt_sal_get_remote_address(conn, &addr);
 
@@ -308,7 +308,7 @@ static ssize_t write_value(struct bt_conn* conn, const struct bt_gatt_attr* attr
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
     }
 
-    element = (gatt_element_t*)attr->user_data;
+    element = ((struct gatt_user_data*)attr->user_data)->element;
 
     if (flags & GATT_WRITE_FLAGS_RELIABLE_WRITE) {
         BT_LOGE("%s, reliable write is not supported", __func__);
@@ -700,6 +700,7 @@ static int alloc_characteristic(struct add_characteristic* ch)
 {
     struct bt_gatt_attr *attr_chrc, *attr_value;
     struct bt_gatt_chrc* chrc_data;
+    struct gatt_user_data user_data = { .element = ch->element };
 
     /* Add Characteristic Declaration */
     attr_chrc = gatt_db_add(&(struct bt_gatt_attr)BT_GATT_ATTRIBUTE(BT_UUID_GATT_CHRC, BT_GATT_PERM_READ, bt_gatt_attr_read_chrc, NULL, (&(struct bt_gatt_chrc) {})), sizeof(*chrc_data));
@@ -712,7 +713,10 @@ static int alloc_characteristic(struct add_characteristic* ch)
         return -EINVAL;
     }
 
-    attr_value = gatt_db_add(&(struct bt_gatt_attr)BT_GATT_ATTRIBUTE(ch->uuid, ch->permissions & GATT_PERM_MASK, read_value, write_value, ch->element), 0);
+    /* The database owns this wrapper. The service owns the element. */
+    attr_value = gatt_db_add(&(struct bt_gatt_attr)BT_GATT_ATTRIBUTE(ch->uuid,
+        ch->permissions & GATT_PERM_MASK, read_value, write_value, &user_data),
+        sizeof(user_data));
     if (!attr_value) {
         BT_LOGE("%s, attr_value allocation failed", __func__);
         return -EINVAL;
@@ -1687,7 +1691,7 @@ static void send_indication_result(struct bt_conn* conn, struct bt_gatt_indicate
         return;
     }
 
-    element = (gatt_element_t*)params->attr->user_data;
+    element = ((struct gatt_user_data*)params->attr->user_data)->element;
 
     if (!element) {
         BT_LOGE("%s, element is NULL", __func__);
